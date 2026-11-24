@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:">
 <title>留痕</title>
 <style>
 :root{--bg:#f5f7f4;--panel:#fff;--side:#eef3ef;--text:#1d2b25;--muted:#5d7066;--line:#d5dfd8;--accent:#177a58;--accent-fg:#fff;--mine:#d8f0e3;--theirs:#fff;--sel:#dcefe5;--radius:12px}
@@ -63,6 +63,7 @@ button.quote:hover{background:var(--sel)}
 .voice{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border:1px solid var(--line);border-radius:999px;background:var(--panel);cursor:pointer;min-width:96px}
 .voice[aria-pressed="true"]{background:var(--sel);border-color:var(--accent)}
 .voice small{color:var(--muted)}
+.player{display:block;max-width:min(320px,100%);max-height:320px;border-radius:8px;background:#000}
 .thumb{display:block;max-width:240px;max-height:240px;border-radius:8px;cursor:zoom-in;background:var(--side)}
 #lightbox{display:none;position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:5;align-items:center;justify-content:center;cursor:zoom-out}
 #lightbox.show{display:flex}
@@ -189,6 +190,16 @@ function buildVoice(m) {
   });
   return btn;
 }
+function buildVideo(m) {
+  const fallback = () => buildCard('video', m.data || {}, m);
+  if (!(m.data && m.data.md5)) return fallback();
+  const v = el('video', 'player');
+  v.controls = true;
+  v.preload = 'metadata';
+  v.src = '/api/video/' + encodeURIComponent(m.talker) + '/' + Number(m.server_id);
+  v.addEventListener('error', () => v.replaceWith(fallback()));
+  return v;
+}
 function buildImage(m) {
   const fallback = () => { const c = buildCard('image', {}); c.dataset.fallback = '1'; return c; };
   if (!(m.data && m.data.md5)) return fallback();
@@ -204,10 +215,12 @@ function buildImage(m) {
 }
 function fileUrl(m) { return '/api/file/' + encodeURIComponent(m.talker) + '/' + Number(m.server_id); }
 function buildCard(kind, d, m) {
-  const labels = { link: '链接', music: '音乐', applet: '小程序', wechat_video: '视频号', file: '文件', transfer: '转账', position: '位置', red_envelope: '红包', image: '图片' };
+  const labels = { link: '链接', music: '音乐', applet: '小程序', wechat_video: '视频号', file: '文件', transfer: '转账', position: '位置', red_envelope: '红包', image: '图片', video: '视频', emoji: '表情' };
   if (!labels[kind]) return null;
   let title = '', sub = '', href = '';
   if (kind === 'image') { title = '图片'; sub = '暂无法预览（媒体文件尚未接入）'; }
+  else if (kind === 'video') { title = '视频'; sub = d.duration_s ? d.duration_s + ' 秒 · 暂无法播放' : '暂无法播放'; }
+  else if (kind === 'emoji') { title = '表情'; sub = '离线模式下不加载远程表情'; }
   else if (kind === 'file') {
     const dl = !!(m && d.md5 && d.ext);
     title = d.name || '文件';
@@ -258,7 +271,7 @@ function buildRow(m, group) {
   const bubble = el('div', 'bubble');
   if (group && !m.is_sender) bubble.append(el('div', 'who', name));
   const d = m.data || {};
-  const card = m.kind === 'image' ? buildImage(m) : m.kind === 'audio' ? buildVoice(m) : buildCard(m.kind, d, m);
+  const card = m.kind === 'image' ? buildImage(m) : m.kind === 'audio' ? buildVoice(m) : m.kind === 'video' ? buildVideo(m) : buildCard(m.kind, d, m);
   if (card) bubble.append(card);
   else bubble.append(el('div', m.kind === 'text' ? '' : 'tag', m.text));
   if (m.kind === 'quote' && d.origin) {

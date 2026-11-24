@@ -105,9 +105,24 @@ def _image(raw, body):
     return 'image', '[图片]', {'md5': md5} if ok else {}
 
 
+def _valid_md5(value) -> str:
+    value = (value or '').lower()
+    return value if len(value) == 32 and all(c in '0123456789abcdef' for c in value) else ''
+
+
 @register(MsgType.VIDEO)
 def _video(raw, body):
-    return 'video', '[视频]', {}
+    root = parse_xml(body)
+    v = root.find('videomsg') if root is not None else None
+    data = {}
+    if v is not None:
+        md5 = _valid_md5(v.get('md5'))
+        if md5:
+            data['md5'] = md5
+        secs = _int(v.get('playlength'))
+        if secs is not None:
+            data['duration_s'] = secs
+    return 'video', '[视频]', data
 
 
 @register(MsgType.AUDIO)
@@ -124,7 +139,12 @@ def _emoji(raw, body):
     emoji = root.find('emoji') if root is not None else None
     data = {}
     if emoji is not None:
-        data = {'url': emoji.get('cdnurl') or '', 'md5': emoji.get('md5') or ''}
+        md5 = _valid_md5(emoji.get('md5'))
+        if md5:
+            data['md5'] = md5
+        url = emoji.get('cdnurl') or ''
+        if url.startswith(('http://', 'https://')):
+            data['url'] = url
     return 'emoji', '[表情]', data
 
 

@@ -181,6 +181,56 @@ class ServerTest(unittest.TestCase):
                 if voice_mod.find_ffmpeg() is not None:
                     self.assertEqual(client.get('/api/voice/%s/6010' % USER).status_code, 503)
 
+    def test_video_endpoint_with_ranges(self):
+        import hashlib
+        md5 = 'a' * 32
+        data = bytes(range(256)) * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            media = Path(tmp) / 'media'
+            (media / 'msg' / 'video' / '2024-05').mkdir(parents=True)
+            (media / 'msg' / 'video' / '2024-05' / 'v.mp4').write_bytes(data)
+            root = Path(tmp) / 'db'
+            for sub in ('message', 'contact', 'session', 'hardlink'):
+                (root / sub).mkdir(parents=True)
+            make_shard(root / 'message' / 'message_0.db', [1])
+            table = 'Msg_' + hashlib.md5(USER.encode()).hexdigest()
+            conn = sqlite3.connect(root / 'message' / 'message_0.db')
+            for seq, typ, m5 in ((10, 43, md5), (11, 43, 'b' * 32), (12, 1, md5)):
+                xml = "<msg><videomsg md5='%s' playlength='3'/></msg>" % m5
+                conn.execute(
+                    'INSERT INTO ' + table + ' (server_id, local_type, sort_seq, real_sender_id, create_time, status, '
+                    'upload_status, server_seq, origin_source, message_content) VALUES (?, ?, ?, 1, ?, 0, 0, 0, 0, ?)',
+                    (5000 + seq, typ, seq, seq * 10, xml))
+            conn.commit()
+            conn.close()
+            hl = sqlite3.connect(root / 'hardlink' / 'hardlink.db')
+            hl.execute('CREATE TABLE dir2id (username TEXT)')
+            hl.execute("INSERT INTO dir2id(username) VALUES ('2024-05')")
+            hl.execute('CREATE TABLE video_hardlink_info_v3 (md5 TEXT, type INTEGER, file_name TEXT, dir1 INTEGER, '
+                       'dir2 INTEGER, extra_buffer BLOB)')
+            hl.execute("INSERT INTO video_hardlink_info_v3 VALUES (?, 4, 'v.mp4', 1, 0, NULL)", (md5,))
+            hl.commit()
+            hl.close()
+            with TestClient(create_app(root, 'wxid_me', media_dir=media)) as client:
+                whole = client.get('/api/video/%s/5010' % USER)
+                self.assertEqual((whole.status_code, whole.content), (200, data))
+                self.assertEqual(whole.headers['content-type'], 'video/mp4')
+                self.assertEqual(whole.headers['accept-ranges'], 'bytes')
+                self.assertEqual(whole.headers['x-content-type-options'], 'nosniff')
+                part = client.get('/api/video/%s/5010' % USER, headers={'Range': 'bytes=10-19'})
+                self.assertEqual((part.status_code, part.content), (206, data[10:20]))
+                self.assertEqual(part.headers['content-range'], 'bytes 10-19/%d' % len(data))
+                tail = client.get('/api/video/%s/5010' % USER, headers={'Range': 'bytes=-5'})
+                self.assertEqual((tail.status_code, tail.content), (206, data[-5:]))
+                bad = client.get('/api/video/%s/5010' % USER, headers={'Range': 'bytes=999999-'})
+                self.assertEqual(bad.status_code, 416)
+                self.assertEqual(bad.headers['content-range'], 'bytes */%d' % len(data))
+                self.assertEqual(client.get('/api/video/%s/5011' % USER).status_code, 404)  # 无 hardlink 记录
+                self.assertEqual(client.get('/api/video/%s/5012' % USER).status_code, 404)  # 不是视频消息
+                self.assertEqual(client.get('/api/video/%s/abc' % USER).status_code, 422)
+            with TestClient(create_app(root, 'wxid_me')) as client:
+                self.assertEqual(client.get('/api/video/%s/5010' % USER).status_code, 404)
+
     def test_index_page_is_served_and_self_contained(self):
         res = self.client.get('/')
         self.assertEqual(res.status_code, 200)

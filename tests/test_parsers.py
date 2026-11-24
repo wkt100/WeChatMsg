@@ -94,6 +94,20 @@ class ParseMessageTest(unittest.TestCase):
         self.assertNotIn('md5', bad.data)
         self.assertNotIn('ext', bad.data)
 
+    def test_video_md5_and_duration_are_validated(self):
+        good = parse_message(raw(MsgType.VIDEO, "<msg><videomsg md5='" + 'AB' * 16 + "' playlength='12'/></msg>"), BOOK)
+        self.assertEqual((good.kind, good.data), ('video', {'md5': 'ab' * 16, 'duration_s': 12}))
+        for bad in ("<msg><videomsg md5='../x' playlength='x'/></msg>", '<msg/>', ''):
+            m = parse_message(raw(MsgType.VIDEO, bad), BOOK)
+            self.assertEqual((m.kind, m.data), ('video', {}))
+
+    def test_emoji_only_keeps_valid_md5_and_http_urls(self):
+        ok = parse_message(raw(MsgType.EMOJI, "<msg><emoji md5='" + 'CD' * 16 + "' cdnurl='https://cdn.example/e.gif'/></msg>"), BOOK)
+        self.assertEqual((ok.kind, ok.data), ('emoji', {'md5': 'cd' * 16, 'url': 'https://cdn.example/e.gif'}))
+        bad = parse_message(raw(MsgType.EMOJI, "<msg><emoji md5='zz' cdnurl='javascript:alert(1)'/></msg>"), BOOK)
+        self.assertEqual((bad.kind, bad.data), ('emoji', {}))
+        self.assertEqual(parse_message(raw(MsgType.EMOJI, ''), BOOK).data, {})
+
     def test_image_md5_is_validated(self):
         good = parse_message(raw(MsgType.IMAGE, "<msg><img md5='" + 'AB' * 16 + "'/></msg>"), BOOK)
         self.assertEqual((good.kind, good.data), ('image', {'md5': 'ab' * 16}))
