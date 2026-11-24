@@ -36,3 +36,7 @@ exporter/ffmpeg.exe
 exporter/resources/ffmpeg.exe
 native-chat/ChatReader.exe
 doc/images/demo1.gif
+
+# 放行重构版服务端目录（上面的 server 规则会误伤它）
+!memotrace/server/
+!memotrace/server/**

@@ -20,12 +20,28 @@ class Page:
 class ChatStore:
     '''db_dir 为解密后的 db_storage 目录；me 为自己的 wxid。'''
 
-    def __init__(self, db_dir, me: str):
+    def __init__(self, db_dir, me: str, version: int = 4):
         root = Path(db_dir)
         self.me = me
-        self.shards = MessageShards(root / 'message')
-        contact_db = root / 'contact' / 'contact.db'
-        self.contacts: ContactBook = load_contacts(contact_db) if contact_db.exists() else ContactBook({})
+        self.version = version
+        if version == 3:
+            from .v3 import MessageShardsV3, load_contacts_v3
+            self._micro = root / 'MicroMsg.db'
+            self.shards = MessageShardsV3(root, me)
+            self.contacts: ContactBook = load_contacts_v3(self._micro)
+        else:
+            self._session_db = root / 'session' / 'session.db'
+            self.shards = MessageShards(root / 'message')
+            contact_db = root / 'contact' / 'contact.db'
+            self.contacts = load_contacts(contact_db) if contact_db.exists() else ContactBook({})
+
+    def sessions(self):
+        '''会话列表：V3 读 MicroMsg.db 的 Session 表，V4 读 session.db。'''
+        if self.version == 3:
+            from .v3 import load_sessions_v3
+            return load_sessions_v3(self._micro, self.contacts)
+        from .sessions import load_sessions
+        return load_sessions(self._session_db, self.contacts)
 
     def close(self) -> None:
         self.shards.close()
