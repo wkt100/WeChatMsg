@@ -40,3 +40,7 @@ doc/images/demo1.gif
 # 放行重构版服务端目录（上面的 server 规则会误伤它）
 !memotrace/server/
 !memotrace/server/**
+
+# 恢复 pyc 忽略（放行规则会让缓存文件重新被跟踪）
+__pycache__/
+*.pyc
