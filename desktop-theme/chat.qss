@@ -1,0 +1,23 @@
+/* Applied to descendants of the chat page only. */
+ChatWindow QLineEdit {
+    background-color: #ffffff;
+    color: #192c26;
+    border: 1px solid #aabeb6;
+    border-radius: 6px;
+    padding: 3px 8px;
+    selection-background-color: #197359;
+}
+ChatWindow QLineEdit:focus { border-color: #167453; }
+ChatWindow QListWidget { background-color: #f8faf9; border: none; }
+ChatWindow QListWidget::item:hover { background-color: #edf4f0; }
+ChatWindow QListWidget::item:selected {
+    background-color: #dcefe5;
+    color: #123c30;
+    border-left: 3px solid #167453;
+}
+ChatWindow TextMessage { font-family: "Microsoft YaHei UI"; font-size: 15px; color: #182822; }
+ChatWindow QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
+ChatWindow QScrollBar::handle:vertical { min-height: 26px; background: #9fb5aa; border-radius: 4px; }
+ChatWindow QScrollBar::handle:vertical:hover { background: #688c7a; }
+ChatWindow QScrollBar::add-line:vertical, ChatWindow QScrollBar::sub-line:vertical { height: 0; }
+ChatWindow QScrollBar::add-page:vertical, ChatWindow QScrollBar::sub-page:vertical { background: transparent; }
