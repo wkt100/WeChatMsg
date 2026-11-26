@@ -2,12 +2,15 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from memotrace.core import v3  # noqa: E402
 from memotrace.core.models import MsgType, RawMessage  # noqa: E402
+from memotrace.core.store import ChatStore  # noqa: E402
+from memotrace.core.v3_content import decode_v3_xml, group_sender, lz4_block  # noqa: E402
 
 TALKER = 'wxid_friend'
 ROOM = '1@chatroom'
@@ -100,8 +103,78 @@ class V3Test(unittest.TestCase):
         self.assertIsNone(self.shards.find_by_server_id(ROOM, 101))  # 会话不匹配
 
 
-if __name__ == '__main__':
-    unittest.main()
+def sender_extra(name: str, *, kind: int = 1) -> bytes:
+    # 根据 msg.proto 的字段号构造小型独立夹具，不调用被测的描述符构建函数。
+    value = name.encode('utf-8')
+    item = bytes((8, kind, 18, len(value))) + value
+    return bytes((26, len(item))) + item
+
+
+class V3ContentTest(unittest.TestCase):
+    def test_bytes_extra_uses_only_sender_entries(self):
+        self.assertEqual(group_sender(sender_extra('wxid_group:123:1') + sender_extra('not_sender', kind=2)),
+                         'wxid_group')
+        self.assertEqual(group_sender(sender_extra('member_alias')), 'member_alias')
+        for bad in (None, b'\x1a\x04\x08', sender_extra('dir/file'), sender_extra('member', kind=2)):
+            self.assertEqual(group_sender(bad), '')
+
+    def test_xml_cleanup_and_invalid_input(self):
+        self.assertEqual(decode_v3_xml('<msg>你好\x01&#x01;</msg>\x00'), '<msg>你好</msg>'.encode())
+        for bad in (None, 123, b'', b'not XML', b'\xf0\xff'):
+            self.assertIsNone(decode_v3_xml(bad))
+
+    @unittest.skipIf(lz4_block is None, '需要 lz4')
+    def test_xml_accepts_raw_and_size_prefixed_lz4(self):
+        xml = '<msg>压缩正文</msg>'.encode()
+        for has_size in (False, True):
+            self.assertEqual(decode_v3_xml(lz4_block.compress(xml + b'\x00', store_size=has_size)), xml)
+
+    def test_group_sender_and_prefix_are_resolved_in_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            shard = Path(d) / 'MSG0.db'
+            make_shard(shard, [
+                (1, 101, 1, 0, 0, 10, 10000, ROOM, 'wxid_other:\n大家好'),
+                (2, 102, 1, 0, 1, 20, 20000, ROOM, '本人回复'),
+                (3, 103, 1, 0, 0, 30, 30000, ROOM, '元数据损坏'),
+            ])
+            with closing(sqlite3.connect(shard)) as conn, conn:
+                conn.execute('ALTER TABLE MSG ADD COLUMN BytesExtra BLOB')
+                conn.executemany('UPDATE MSG SET BytesExtra = ? WHERE localId = ?', [
+                    (sender_extra('wxid_other:123:1'), 1), (sender_extra('wxid_other'), 2), (b'\x1a\xff', 3),
+                ])
+            with ChatStore(d, 'wxid_me', version=3) as store:
+                messages = store.history(ROOM, limit=10).messages
+                self.assertEqual([(m.sender, m.is_sender, m.text) for m in messages], [
+                    ('wxid_other', False, '大家好'), ('wxid_me', True, '本人回复'), ('', False, '元数据损坏'),
+                ])
+            with ChatStore(d, '', version=3) as store:
+                self.assertFalse(store.history(ROOM, limit=1).messages[0].is_sender)
+
+    @unittest.skipIf(lz4_block is None, '需要 lz4')
+    def test_compressed_and_fallback_content_through_store(self):
+        plain_xml = '<msg><appmsg><title>未压缩标题</title></appmsg></msg>'
+        link_xml = '<msg><appmsg><title>压缩标题</title><des>详情</des></appmsg></msg>'.encode()
+        text_xml = '<msg><appmsg><title>应用文字</title></appmsg></msg>'.encode()
+        with tempfile.TemporaryDirectory() as d:
+            shard = Path(d) / 'MSG0.db'
+            make_shard(shard, [
+                (1, 101, 49, 5, 0, 10, 10000, TALKER, ''),
+                (2, 102, 49, 5, 0, 20, 20000, TALKER, plain_xml),
+                (3, 103, 49, 1, 0, 30, 30000, TALKER, ''),
+                (4, 104, 10000, 4, 1, 40, 40000, TALKER, '拍了拍好友'),
+            ])
+            with closing(sqlite3.connect(shard)) as conn, conn:
+                conn.executemany('UPDATE MSG SET CompressContent = ? WHERE localId = ?', [
+                    (lz4_block.compress(link_xml, store_size=False), 1), (b'invalid', 2),
+                    (lz4_block.compress(text_xml), 3),
+                ])
+            with ChatStore(d, 'wxid_me', version=3) as store:
+                messages = list(store.iter_parsed(TALKER))
+                self.assertEqual((messages[0].kind, messages[0].data['title']), ('link', '压缩标题'))
+                self.assertEqual(messages[0].data['desc'], '详情')
+                self.assertEqual(messages[1].data['title'], '未压缩标题')
+                self.assertEqual((messages[2].kind, messages[2].text), ('text', '应用文字'))
+                self.assertEqual((messages[3].kind, messages[3].text), ('pat', '拍了拍好友'))
 
 
 class V3ContactSessionTest(unittest.TestCase):
@@ -163,3 +236,8 @@ class V3ServerTest(unittest.TestCase):
                 hits = client.get('/api/conversations/%s/search' % TALKER, params={'q': 'wor'}).json()['hits']
                 self.assertEqual([h['sort_seq'] for h in hits], [20000])
                 self.assertEqual(client.get('/api/voice/%s/102' % TALKER).status_code, 404)
+                exported = client.get(f'/api/conversations/{TALKER}/export/json')
+                self.assertEqual(exported.status_code, 200)
+                self.assertEqual(exported.json(), [{'conversations': [
+                    {'role': 'user', 'content': 'hello'}, {'role': 'assistant', 'content': 'world'},
+                ]}])

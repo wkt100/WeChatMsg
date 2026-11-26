@@ -231,6 +231,36 @@ class ServerTest(unittest.TestCase):
             with TestClient(create_app(root, 'wxid_me')) as client:
                 self.assertEqual(client.get('/api/video/%s/5010' % USER).status_code, 404)
 
+    def test_exports_download_full_or_date_filtered_history(self):
+        import csv
+        import io
+
+        url = f'/api/conversations/{USER}/export/'
+        csv_res = self.client.get(url + 'csv')
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertTrue(csv_res.headers['content-type'].startswith('text/csv'))
+        self.assertEqual(csv_res.headers['content-disposition'], 'attachment; filename="memotrace-chat.csv"')
+        self.assertEqual(csv_res.headers['cache-control'], 'no-store')
+        self.assertEqual(csv_res.headers['x-content-type-options'], 'nosniff')
+        rows = list(csv.DictReader(io.StringIO(csv_res.content.decode('utf-8-sig'))))
+        self.assertEqual([row['内容'] for row in rows], [f'm{i}' for i in range(1, 9)])
+
+        html_res = self.client.get(url + 'html', params={'start': 20, 'end': 40})
+        self.assertEqual(html_res.status_code, 200)
+        self.assertEqual(html_res.text.count('<article>'), 3)
+        for i in (2, 3, 4):
+            self.assertIn(f'<p dir="auto">m{i}</p>', html_res.text)
+        empty = self.client.get(url + 'html', params={'start': 100})
+        self.assertIn('所选范围没有消息', empty.text)
+        self.assertEqual(self.client.get(url + 'json').json(), [])
+
+    def test_export_rejects_invalid_parameters_and_group_training(self):
+        url = f'/api/conversations/{USER}/export/'
+        self.assertEqual(self.client.get(url + 'zip').status_code, 422)
+        self.assertEqual(self.client.get(url + 'csv', params={'start': 40, 'end': 20}).status_code, 422)
+        self.assertEqual(self.client.get(url + 'csv', params={'start': 2**63}).status_code, 422)
+        self.assertEqual(self.client.get('/api/conversations/9@chatroom/export/json').status_code, 422)
+
     def test_index_page_is_served_and_self_contained(self):
         res = self.client.get('/')
         self.assertEqual(res.status_code, 200)

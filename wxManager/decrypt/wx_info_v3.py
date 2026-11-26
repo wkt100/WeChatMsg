@@ -158,7 +158,7 @@ def get_wx_dir(wxid):
         return ''
 
 
-def get_key(db_path, addr_len):
+def get_key(db_path, addr_len, pid):
     def read_key_bytes(h_process, address, address_len=8):
         array = ctypes.create_string_buffer(address_len)
         if ReadProcessMemory(h_process, void_p(address), array, address_len, 0) == 0: return ""
@@ -193,27 +193,24 @@ def get_key(db_path, addr_len):
     phone_type2 = "android\x00"
     phone_type3 = "ipad\x00"
 
-    pm = pymem.Pymem("WeChat.exe")
-    module_name = "WeChatWin.dll"
-
-    MicroMsg_path = os.path.join(db_path, "MSG", "MicroMsg.db")
-
-    type1_addrs = pm.pattern_scan_module(phone_type1.encode(), module_name, return_multiple=True)
-    type2_addrs = pm.pattern_scan_module(phone_type2.encode(), module_name, return_multiple=True)
-    type3_addrs = pm.pattern_scan_module(phone_type3.encode(), module_name, return_multiple=True)
-    type_addrs = type1_addrs if len(type1_addrs) >= 2 else type2_addrs if len(type2_addrs) >= 2 else type3_addrs if len(
-        type3_addrs) >= 2 else ""
-    # print(type_addrs)
-    if type_addrs == "":
+    pm = pymem.Pymem()
+    pm.open_process_from_id(pid)
+    try:
+        module_name = "WeChatWin.dll"
+        MicroMsg_path = os.path.join(db_path, "MSG", "MicroMsg.db")
+        type1_addrs = pm.pattern_scan_module(phone_type1.encode(), module_name, return_multiple=True)
+        type2_addrs = pm.pattern_scan_module(phone_type2.encode(), module_name, return_multiple=True)
+        type3_addrs = pm.pattern_scan_module(phone_type3.encode(), module_name, return_multiple=True)
+        type_addrs = (type1_addrs if len(type1_addrs) >= 2 else type2_addrs if len(type2_addrs) >= 2
+                      else type3_addrs if len(type3_addrs) >= 2 else [])
+        for address in reversed(type_addrs):
+            for offset in range(address, address - 2000, -addr_len):
+                key_bytes = read_key_bytes(pm.process_handle, offset, addr_len)
+                if key_bytes and db_path and verify_key(key_bytes, MicroMsg_path):
+                    return key_bytes.hex()
         return ""
-    for i in type_addrs[::-1]:
-        for j in range(i, i - 2000, -addr_len):
-            key_bytes = read_key_bytes(pm.process_handle, j, addr_len)
-            if key_bytes == "":
-                continue
-            if db_path != "" and verify_key(key_bytes, MicroMsg_path):
-                return key_bytes.hex()
-    return ""
+    finally:
+        pm.close_process()
 
 
 def dump_wechat_info_v3(version_list, pid) -> WeChatInfo:
@@ -253,7 +250,7 @@ def dump_wechat_info_v3(version_list, pid) -> WeChatInfo:
 
     wechat_info.wxid = get_info_wxid(Handle)
     wechat_info.wx_dir = get_wx_dir(wechat_info.wxid)
-    wechat_info.key = get_key(wechat_info.wx_dir, addrLen)
+    wechat_info.key = get_key(wechat_info.wx_dir, addrLen, pid)
     if not wechat_info.key:
         wechat_info.errcode = 404
         wechat_info.errmsg = '请重启微信后重试。'

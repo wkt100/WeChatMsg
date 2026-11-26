@@ -25,23 +25,28 @@ class ChatStore:
         self.me = me
         self.version = version
         if version == 3:
-            from .v3 import MessageShardsV3, load_contacts_v3
+            from .v3 import MessageShardsV3, load_contacts_v3, raw_message
             self._micro = root / 'MicroMsg.db'
-            self.shards = MessageShardsV3(root, me)
             self.contacts: ContactBook = load_contacts_v3(self._micro)
+            self.shards = MessageShardsV3(root, me)
+            self._raw_message = raw_message
         else:
             self._session_db = root / 'session' / 'session.db'
             self.shards = MessageShards(root / 'message')
             contact_db = root / 'contact' / 'contact.db'
             self.contacts = load_contacts(contact_db) if contact_db.exists() else ContactBook({})
+            self._raw_message = lambda row, username: RawMessage.from_row(row, username, self.me)
 
     def sessions(self):
         '''会话列表：V3 读 MicroMsg.db 的 Session 表，V4 读 session.db。'''
         if self.version == 3:
             from .v3 import load_sessions_v3
-            return load_sessions_v3(self._micro, self.contacts)
-        from .sessions import load_sessions
-        return load_sessions(self._session_db, self.contacts)
+            sessions = load_sessions_v3(self._micro, self.contacts)
+        else:
+            from .sessions import load_sessions
+            sessions = load_sessions(self._session_db, self.contacts)
+        return [session for session in sessions if not session.username.lower().startswith('gh_')
+                and session.username.lower() != 'brandsessionholder']
 
     def close(self) -> None:
         self.shards.close()
@@ -53,7 +58,7 @@ class ChatStore:
         self.close()
 
     def _parse(self, row, username: str) -> ParsedMessage:
-        return parse_message(RawMessage.from_row(row, username, self.me), self.contacts)
+        return parse_message(self._raw_message(row, username), self.contacts)
 
     def _with_quote(self, msg: ParsedMessage, username: str, cache: Dict[int, Optional[dict]]) -> ParsedMessage:
         '''引用消息：按 server_id 精确定位原文并附上摘要，同一批内带缓存。'''
@@ -91,8 +96,9 @@ class ChatStore:
         return Page(messages=parsed, next_cursor=cursor)
 
     def iter_parsed(self, username: str, start: Optional[int] = None,
-                    end: Optional[int] = None) -> Iterator[ParsedMessage]:
-        '''按时间范围（闭区间）流式产出，不会把整个会话载入内存。'''
+                    end: Optional[int] = None, *, resolve_quotes: bool = True) -> Iterator[ParsedMessage]:
+        '''按时间范围（闭区间）流式产出。只需要摘要时可跳过引用原文查询。'''
         cache: Dict[int, Optional[dict]] = {}
         for row in self.shards.iter_messages(username, start, end):
-            yield self._with_quote(self._parse(row, username), username, cache)
+            message = self._parse(row, username)
+            yield self._with_quote(message, username, cache) if resolve_quotes else message

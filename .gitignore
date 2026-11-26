@@ -41,6 +41,18 @@ doc/images/demo1.gif
 !memotrace/server/
 !memotrace/server/**
 
+# 本机档案及导入暂存目录
+/chat_bak/
+.memotrace-import-*/
+*.db-wal
+*.db-shm
+*.db-journal
+
+# 本地开发环境
+/.venv/
+.pytest_cache/
+.trae/
+
 # 恢复 pyc 忽略（放行规则会让缓存文件重新被跟踪）
 __pycache__/
 *.pyc

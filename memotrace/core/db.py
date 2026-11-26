@@ -138,9 +138,15 @@ class MessageShards:
 class VoiceStore:
     '''V4 语音原始数据：message/media_N.db 的 VoiceInfo 表，按 svr_id（即消息的 server_id）读取 silk，只读。'''
 
-    def __init__(self, message_dir):
+    def __init__(self, message_dir, version: int = 4):
         directory = Path(message_dir)
-        self._conns = [open_readonly(p) for p in find_shards(directory, 'media')] if directory.is_dir() else []
+        if version == 3:
+            paths = sorted({*directory.glob('MediaMSG*.db'), *(directory / 'Multi').glob('MediaMSG*.db')})
+            self._query = 'SELECT Buf FROM Media WHERE Reserved0 = ?'
+        else:
+            paths = find_shards(directory, 'media') if directory.is_dir() else []
+            self._query = 'SELECT voice_data FROM VoiceInfo WHERE svr_id = ?'
+        self._conns = [open_readonly(path) for path in paths]
 
     def close(self) -> None:
         for conn in self._conns:
@@ -150,7 +156,7 @@ class VoiceStore:
     def get(self, server_id: int) -> Optional[bytes]:
         for conn in self._conns:
             try:
-                row = conn.execute('SELECT voice_data FROM VoiceInfo WHERE svr_id = ?', (server_id,)).fetchone()
+                row = conn.execute(self._query, (server_id,)).fetchone()
             except sqlite3.OperationalError:  # 该分片没有 VoiceInfo 表
                 continue
             if row and row[0]:

@@ -264,7 +264,6 @@ def verify_key(key: bytes, buffer: bytes, flag, result):
     if flag.value:  # 如果其他进程已找到结果，提前退出
         return False
     if is_ok(key, buffer):  # 替换为实际的目标检测条件
-        print("Key found!", key)
         with flag.get_lock():  # 保证线程安全
             flag.value = True
             return key
@@ -280,7 +279,6 @@ def get_key_(keys, buf):
 
     for r in results:
         if r:
-            print("Key found!", r)
             return bytes.hex(r)
     return None
 

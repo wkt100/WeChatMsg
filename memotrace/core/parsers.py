@@ -84,9 +84,14 @@ def register(*types):
     return deco
 
 
-@register(MsgType.TEXT, 2)
+@register(MsgType.TEXT)
 def _text(raw, body):
     return 'text', body, {}
+
+
+@register(2)
+def _app_text(raw, body):
+    return 'text', _child_text(_appmsg(raw), 'title') or body, {}
 
 
 @register(MsgType.SYSTEM, MsgType.PAT)
