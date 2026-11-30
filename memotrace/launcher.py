@@ -1,14 +1,17 @@
 """Windows launcher for local archives and opt-in backups."""
 from __future__ import annotations
 
+import json
 import os
 import queue
+import re
 import shutil
 import socket
 import threading
 import tkinter as tk
 import webbrowser
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import datetime
 from multiprocessing import freeze_support
 from pathlib import Path
 from time import time
@@ -19,7 +22,12 @@ import uvicorn
 
 from .core.archive_registry import (Archive, REGISTRY_PATH, backup, due, find_archives, list_snapshots,
                                     load_registry, save_registry, snapshot_id, snapshot_map)
+from .core.exports import FORMAT_LABELS
+from .core.focus import (KIND_LABELS, FocusConfig, SyncError, export_html_file,
+                         export_training_dataset_files, export_training_json_file,
+                         recent_messages, run_loop)
 from .core.import_account import database_root, import_account
+from .core.store import ChatStore
 from .server.archive_app import create_archive_app
 
 CONFIG = REGISTRY_PATH
@@ -92,6 +100,8 @@ class Launcher:
         self.snapshot_paths = []
         self.user_buttons = {}
         self.current = ''
+        self.focus_job = None  # {'config': FocusConfig, 'stop': Event}；None 表示未在同步
+        self.preview_key = ''  # 上次预览的 (工作区, 文件修改时间)，用于跳过无变化的重建
         try:
             self.profiles, self.active = load_registry(CONFIG)
         except (OSError, ValueError, TypeError, AttributeError):
@@ -100,8 +110,8 @@ class Launcher:
             return
         self.status = tk.StringVar(value='单击选中用户，双击打开聊天记录；新增用户只需导入一次。')
         window.title('留痕 · 本地档案管理')
-        window.geometry('820x520')
-        window.minsize(680, 440)
+        window.geometry('900x700')
+        window.minsize(760, 560)
         _apply_style(window)
         frame = ttk.Frame(window, padding=20)
         frame.pack(fill='both', expand=True)
@@ -121,7 +131,7 @@ class Launcher:
         self.snapshot_heading = tk.StringVar(value='备份快照')
         ttk.Label(frame, textvariable=self.snapshot_heading, font=('Microsoft YaHei UI', 11, 'bold')).pack(anchor='w')
         snapshot_table = ttk.Frame(frame)
-        snapshot_table.pack(fill='both', expand=True, pady=(5, 0))
+        snapshot_table.pack(fill='x', pady=(5, 0))
         self.snapshots = ttk.Treeview(snapshot_table, columns=('time', 'folder'), show='tree headings',
                                       selectmode='browse', height=4)
         for column, title, width in (('#0', '状态', 115), ('time', '备份时间', 155), ('folder', '快照文件夹', 305)):
@@ -140,11 +150,27 @@ class Launcher:
         self.sync_button.pack(side='left', padx=(0, 6))
         self.settings_button = ttk.Button(backup_bar, text='备份设置', command=self.settings)
         self.settings_button.pack(side='left')
+        self.focus_button = ttk.Button(backup_bar, text='单人同步', command=self.focus_button_click)
+        self.focus_button.pack(side='left', padx=(6, 0))
         self.delete_snapshot_button = ttk.Button(backup_bar, text='删除选中快照', command=self.delete_snapshot)
         self.delete_snapshot_button.pack(side='right')
         self.snapshots.tag_configure('odd', background='#f7f9f8')
         ttk.Label(frame, textvariable=self.status, wraplength=620, justify='left',
-                  style='Muted.TLabel').pack(anchor='w')
+                  style='Muted.TLabel').pack(anchor='w', pady=(0, 10))
+        self.preview_heading = tk.StringVar(value='消息同步预览')
+        ttk.Label(frame, textvariable=self.preview_heading, font=('Microsoft YaHei UI', 11, 'bold')).pack(anchor='w')
+        preview_table = ttk.Frame(frame)
+        preview_table.pack(fill='both', expand=True, pady=(5, 0))
+        self.preview = ttk.Treeview(preview_table, columns=('time', 'sender', 'kind', 'content'),
+                                    show='headings', selectmode='browse', height=6)
+        for column, title, width in (('time', '时间', 125), ('sender', '发送人', 90),
+                                     ('kind', '类型', 70), ('content', '内容', 395)):
+            self.preview.heading(column, text=title)
+            self.preview.column(column, width=width, stretch=column == 'content')
+        preview_scroll = ttk.Scrollbar(preview_table, orient='vertical', command=self.preview.yview)
+        self.preview.configure(yscrollcommand=preview_scroll.set)
+        self.preview.pack(side='left', fill='both', expand=True)
+        preview_scroll.pack(side='right', fill='y')
         self.snapshots.bind('<<TreeviewSelect>>', lambda event: self.update_snapshot_buttons())
         self.snapshots.bind('<Double-1>', lambda event: self.open_snapshot() if self.snapshots.identify_row(event.y) else None)
         self.snapshots.bind('<Return>', lambda event: self.open_snapshot())
@@ -157,8 +183,6 @@ class Launcher:
         return self.current if self.current in self.profiles else ''
 
     def refresh(self, selected=''):
-        from datetime import datetime
-
         self.current = selected if selected in self.profiles else ''
         for button in self.user_buttons.values():
             button.destroy()
@@ -176,6 +200,7 @@ class Launcher:
             button.pack(fill='x', pady=3)
             self.user_buttons[identifier] = button
         self.refresh_snapshots()
+        self.refresh_preview()
 
     def select_user(self, identifier):
         if identifier not in self.profiles or self.busy:
@@ -184,6 +209,7 @@ class Launcher:
         for key, button in self.user_buttons.items():
             button.configure(style='Accent.TButton' if key == identifier else 'User.TButton')
         self.refresh_snapshots()
+        self.refresh_preview()
         self.update_snapshot_buttons()
 
     def refresh_snapshots(self):
@@ -214,6 +240,53 @@ class Launcher:
         self.settings_button.configure(state='normal' if selected else 'disabled')
         history = self.snapshots.selection() and int(self.snapshots.selection()[0]) > 0
         self.delete_snapshot_button.configure(state='normal' if selected and history else 'disabled')
+
+    def focus_workspace(self):
+        '''当前关注同步的工作区：正在同步时用运行中的配置，否则用已保存的配置。'''
+        if self.focus_job:
+            return self.focus_job['config'].workspace
+        profile = self.profiles.get(self.selected())
+        if profile is None or not profile.focus_config:
+            return ''
+        try:
+            return FocusConfig(**json.loads(profile.focus_config)).workspace
+        except (ValueError, TypeError):
+            return ''
+
+    def refresh_preview(self):
+        '''把最近同步到的消息填进预览表格。'''
+        workspace = self.focus_workspace()
+        if not workspace:
+            self.preview_heading.set('消息同步预览 · 尚未配置单人同步')
+            self.preview.delete(*self.preview.get_children())
+            self.preview_key = ''
+            return
+        try:
+            stamp = (Path(workspace) / 'messages.jsonl').stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        if (workspace, stamp) == getattr(self, 'preview_key', None):
+            return  # 文件没有变化，不必重建表格
+        self.preview_key = (workspace, stamp)
+        self.preview.delete(*self.preview.get_children())
+        try:
+            messages = recent_messages(workspace, limit=60)
+        except OSError:
+            messages = []
+        if not messages:
+            self.preview_heading.set(f'消息同步预览 · {Path(workspace).name}（暂无消息）')
+            return
+        self.preview_heading.set(f'消息同步预览 · {Path(workspace).name}（最近 {len(messages)} 条）')
+        for message in messages:
+            stamp_text = datetime.fromtimestamp(message.create_time).strftime('%m-%d %H:%M:%S')
+            sender = '我' if message.is_sender else (message.sender_name or message.sender or '对方')
+            content = message.text.replace('\n', ' ').strip()
+            if len(content) > 120:
+                content = content[:120] + '…'
+            self.preview.insert('', 'end', values=(stamp_text, sender, FORMAT_LABELS.get(message.kind, '未知类型'), content))
+        children = self.preview.get_children()
+        if children:
+            self.preview.see(children[-1])
 
     def open_snapshot(self):
         identifier = self.selected()
@@ -432,8 +505,6 @@ class Launcher:
             if not source_path.is_dir() or not destination_path.is_dir():
                 messagebox.showwarning('目录不存在', '请选择已存在的文件夹。', parent=dialog)
                 return
-            from datetime import datetime
-
             identifier = uuid4().hex
             target = destination_path / ('留痕-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + identifier[:8])
 
@@ -483,6 +554,159 @@ class Launcher:
         ttk.Button(frame, text='保存设置', command=submit, style='Accent.TButton').grid(row=5, column=1, sticky='e')
         self.window.wait_window(dialog)
 
+    def focus_button_click(self):
+        if self.busy:
+            return
+        if self.focus_job:
+            self.stop_focus()
+            return
+        if not self.selected():
+            self.status.set('请先点击选中一个用户，再配置单人同步。')
+            return
+        self.focus_settings()
+
+    def focus_settings(self):
+        identifier = self.selected()
+        if not identifier:
+            return
+        profile = self.profiles[identifier]
+        saved = None
+        if profile.focus_config:
+            try:
+                saved = FocusConfig(**json.loads(profile.focus_config))
+            except (ValueError, TypeError):
+                saved = None
+        dialog, frame = self.form('单人同步 · ' + profile.label)
+        frame.columnconfigure(1, weight=1)
+        kind_value = tk.StringVar(master=frame,
+                                  value=KIND_LABELS.get(saved.kind if saved else 'private', '好友私聊'))
+        ttk.Label(frame, text='关注类型').grid(row=0, column=0, sticky='w')
+        ttk.Combobox(frame, textvariable=kind_value, state='readonly', width=20,
+                     values=list(KIND_LABELS.values())).grid(row=0, column=1, sticky='w', padx=8, pady=5)
+        conversation_var = tk.StringVar(master=frame, value=saved.conversation if saved else '')
+        ttk.Label(frame, text='会话 wxid').grid(row=1, column=0, sticky='w')
+        conversation = ttk.Combobox(frame, textvariable=conversation_var, width=47)
+        conversation.grid(row=1, column=1, sticky='ew', padx=8, pady=5)
+        member = self.field(frame, 2, '群成员 wxid', saved.member if saved else '')
+        raw = self.field(frame, 3, '原始微信目录', saved.raw_dir if saved else profile.source, directory=True)
+        workspace = self.field(frame, 4, '数据保存目录',
+                               saved.workspace if saved else str(Path(profile.archive).parent / ('留痕-关注-' + profile.me)),
+                               directory=True)
+        interval_var = tk.StringVar(master=frame, value=str(saved.interval if saved else 30))
+        ttk.Label(frame, text='同步间隔（秒）').grid(row=5, column=0, sticky='w')
+        ttk.Entry(frame, textvariable=interval_var, width=8).grid(row=5, column=1, sticky='w', padx=8, pady=5)
+        backfill = tk.BooleanVar(master=frame, value=saved.backfill if saved else True)
+        ttk.Checkbutton(frame, text='首次同步回溯全部历史', variable=backfill).grid(row=6, column=1, sticky='w')
+        auto_export = tk.BooleanVar(master=frame, value=saved.auto_export if saved else True)
+        ttk.Checkbutton(frame, text='每次有新消息后自动更新训练 JSON', variable=auto_export).grid(row=7, column=1, sticky='w')
+        status = tk.StringVar(master=frame, value='可从下拉列表选择会话（自动填入 wxid），或直接粘贴。')
+        ttk.Label(frame, textvariable=status, wraplength=485).grid(row=8, columnspan=3, sticky='w', pady=6)
+
+        def pick_session(event=None):
+            match = re.search(r'（([^（）]+)）$', conversation_var.get())
+            if match:
+                conversation_var.set(match.group(1))
+
+        try:
+            with ChatStore(profile.archive, profile.me, profile.version) as store:
+                names = [f'{s.name or s.username}（{s.username}）' for s in store.sessions()]
+            conversation.configure(values=names)
+            status.set(f'已读取 {len(names)} 个会话；同步期间请保持对应微信登录。')
+        except Exception as error:
+            status.set(f'读取会话列表失败（可直接粘贴 wxid）：{error}')
+        conversation.bind('<<ComboboxSelected>>', pick_session)
+
+        def build_config():
+            kind = next(key for key, label in KIND_LABELS.items() if label == kind_value.get())
+            try:
+                interval = int(interval_var.get().strip())
+            except ValueError:
+                raise SyncError('同步间隔必须是整数秒。') from None
+            return FocusConfig(kind=kind, conversation=conversation_var.get().strip(),
+                               member=member.get().strip(), raw_dir=raw.get().strip(),
+                               workspace=workspace.get().strip(), version=profile.version,
+                               interval=interval, backfill=backfill.get(),
+                               auto_export=auto_export.get(), me=profile.me)
+
+        def start():
+            try:
+                config = build_config()
+                config.validate()
+            except SyncError as error:
+                status.set(str(error))
+                return
+            self.persist(identifier, replace(profile,
+                                             focus_config=json.dumps(asdict(config), ensure_ascii=False)))
+            self.start_focus(config)
+            self.status.set(f'单人同步已开始（{config.conversation}），进度显示在主窗口。')
+            dialog.destroy()
+
+        def export_now():
+            target = workspace.get().strip()
+            if not target:
+                status.set('请先设置数据保存目录。')
+                return
+            status.set('正在导出训练 JSON…')
+
+            def work():
+                try:
+                    count = export_training_json_file(target)
+                    train_path, dev_path = export_training_dataset_files(target)
+                    self.events.put(('focus-status', '',
+                                     f'训练 JSON 导出完成：{count} 条消息。\n'
+                                     f'训练集 {train_path}\n验证集 {dev_path}'))
+                except Exception as error:
+                    self.events.put(('focus-status', '', '导出失败：' + str(error)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def view_now():
+            target = workspace.get().strip()
+            if not target:
+                status.set('请先设置数据保存目录。')
+                return
+            status.set('正在生成消息查看页…')
+
+            def work():
+                try:
+                    path = export_html_file(target, profile.label)
+                    self.events.put(('focus-status', '', f'消息查看页已生成：{path}'))
+                    webbrowser.open(path.as_uri())
+                except Exception as error:
+                    self.events.put(('focus-status', '', '生成失败：' + str(error)))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=9, column=1, sticky='e', pady=8)
+        ttk.Button(buttons, text='查看消息', command=view_now).pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text='导出训练 JSON', command=export_now).pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text='停止同步', command=self.stop_focus,
+                   state='normal' if self.focus_job else 'disabled').pack(side='left', padx=(0, 6))
+        ttk.Button(buttons, text='开始同步', command=start, style='Accent.TButton').pack(side='left')
+        self.window.wait_window(dialog)
+
+    def start_focus(self, config):
+        stop = threading.Event()
+
+        def run():
+            try:
+                run_loop(config, stop, lambda text: self.events.put(('focus-status', '', text)))
+            finally:
+                self.events.put(('focus-stopped', '', None))
+
+        threading.Thread(target=run, daemon=True).start()
+        self.focus_job = {'config': config, 'stop': stop}
+        self._update_focus_button()
+
+    def stop_focus(self):
+        if self.focus_job:
+            self.focus_job['stop'].set()
+            self.status.set('正在停止单人同步…')
+
+    def _update_focus_button(self):
+        self.focus_button.configure(text='停止同步' if self.focus_job else '单人同步')
+
     def run_job(self, kind, identifier, work, status):
         self.busy = True
         self.status.set(status)
@@ -511,7 +735,11 @@ class Launcher:
         self.run_job('backup', identifier, lambda: backup(profile, identifier), f'正在备份「{profile.label}」…')
 
     def tick(self):
-        if not self.busy and self.window.grab_current() is None:
+        try:
+            grabbed = self.window.grab_current()
+        except KeyError:
+            grabbed = 'popdown'  # Combobox 下拉列表弹出期间 grab_current 解析不到控件
+        if not self.busy and grabbed is None:
             now = time()
             for identifier, profile in self.profiles.items():
                 if due(profile, now, self.attempts.get(identifier)):
@@ -573,6 +801,14 @@ class Launcher:
             elif kind == 'job-error':
                 self.busy = False
                 self.status.set('操作未完成：' + value)
+            elif kind == 'focus-status':
+                self.status.set(value)
+                self.refresh_preview()
+            elif kind == 'focus-stopped':
+                self.focus_job = None
+                self.status.set('单人同步已停止。')
+                self._update_focus_button()
+                self.refresh_preview()
             else:
                 self.busy = False
                 profile, warnings = value
@@ -602,6 +838,11 @@ class Launcher:
         if self.busy:
             messagebox.showinfo('正在处理', '请等待当前操作结束。', parent=self.window)
             return
+        if self.focus_job and not messagebox.askyesno(
+                '单人同步运行中', '关闭启动器会停止单人同步。仍要退出？', parent=self.window):
+            return
+        if self.focus_job:
+            self.focus_job['stop'].set()
         if self.reader:
             self.reader.should_exit = True
         self.window.destroy()

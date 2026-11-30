@@ -48,10 +48,16 @@ doc/images/demo1.gif
 *.db-shm
 *.db-journal
 
+# 单人同步工作区产物（含真实聊天内容与训练集）
+*.jsonl
+/workdir/
+/留痕-关注-*/
+
 # 本地开发环境
 /.venv/
 .pytest_cache/
 .trae/
+.claude/
 
 # 恢复 pyc 忽略（放行规则会让缓存文件重新被跟踪）
 __pycache__/

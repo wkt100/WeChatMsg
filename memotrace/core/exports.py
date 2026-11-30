@@ -5,9 +5,11 @@ import csv
 import html
 import json
 import unicodedata
+from dataclasses import replace
 from datetime import datetime
 from typing import Iterable, Iterator
 
+from .emojis import strip_builtin_emoji
 from .parsers import ParsedMessage
 
 _FORMAT_LABELS = {
@@ -16,6 +18,8 @@ _FORMAT_LABELS = {
     'system': '系统', 'pat': '拍一拍', 'transfer': '转账', 'red_envelope': '红包', 'music': '音乐',
     'applet': '小程序', 'wechat_video': '视频号', 'unknown': '未知类型',
 }
+
+FORMAT_LABELS = _FORMAT_LABELS  # 对外暴露，供预览面板显示消息类型
 
 
 def _time_text(timestamp: int) -> str:
@@ -103,22 +107,58 @@ def _example(messages: list[ParsedMessage]) -> dict | None:
     return {'conversations': turns}
 
 
-def export_training_json(messages: Iterable[ParsedMessage]) -> Iterator[str]:
-    """ChatGLM3 风格的 JSON 数组；仅私聊文字，按间隔切段，每段最多 64 条。"""
-    yield '[\n'
-    separator = ''
+def iter_training_examples(messages: Iterable[ParsedMessage]) -> Iterator[dict]:
+    """按 ChatGLM3 约定切分出问答样本：仅私聊文字，按间隔切段，每段最多 64 条。
+
+    表情不进入训练数据：整条消息的表情（kind='emoji'）直接丢弃；文字消息里内嵌的
+    内置表情占位符（如 [旺柴]）会被剥离，纯表情消息剥离后为空也会丢弃。
+    """
     pending: list[ParsedMessage] = []
     for message in messages:
         if message.kind != 'text' or not message.text.strip():
             continue
+        text = strip_builtin_emoji(message.text)
+        if not text.strip():
+            continue
+        if text != message.text:
+            message = replace(message, text=text)
         if pending and (len(pending) >= 64 or message.create_time - pending[-1].create_time > 120):
             example = _example(pending)
             if example is not None:
-                yield separator + json.dumps(example, ensure_ascii=False)
-                separator = ',\n'
+                yield example
             pending.clear()
         pending.append(message)
     example = _example(pending)
     if example is not None:
+        yield example
+
+
+def dump_examples_json(examples: Iterable[dict]) -> Iterator[str]:
+    """ChatGLM3 风格的 JSON 数组，样本已切分好。"""
+    yield '[\n'
+    separator = ''
+    for example in examples:
         yield separator + json.dumps(example, ensure_ascii=False)
+        separator = ',\n'
     yield '\n]\n'
+
+
+def export_training_json(messages: Iterable[ParsedMessage]) -> Iterator[str]:
+    """ChatGLM3 风格的 JSON 数组。"""
+    return dump_examples_json(iter_training_examples(messages))
+
+
+def split_train_dev(examples: list[dict], dev_ratio: float = 0.1) -> tuple[list[dict], list[dict]]:
+    """切分训练集与验证集。ChatGLM3 要求两者都存在，样本太少时两边同源。"""
+    total = len(examples)
+    if total <= 1:
+        return list(examples), list(examples)
+    dev_count = min(max(1, round(total * dev_ratio)), total - 1)
+    cut = total - dev_count
+    return examples[:cut], examples[cut:]
+
+
+def export_training_jsonl(examples: Iterable[dict]) -> Iterator[str]:
+    """ChatGLM3 官方 AdvertiseGen 风格：每行一个样本的 JSON Lines。"""
+    for example in examples:
+        yield json.dumps(example, ensure_ascii=False) + '\n'

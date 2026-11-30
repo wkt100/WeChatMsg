@@ -79,3 +79,21 @@ class TrainingExportTest(unittest.TestCase):
         data = json.loads(''.join(export_training_json(
             message(i + 1, mine=i % 2 == 1) for i in range(130))))
         self.assertEqual([len(item['conversations']) for item in data], [64, 64, 2])
+
+    def test_emoji_never_enters_training_data(self):
+        rows = [message(1, '[旺柴]'), message(2, '[发怒][偷笑]', mine=True),
+                message(3, '[捂脸]我现在都学乖了'), message(4, '好的', mine=True),
+                message(5, '[表情]', kind='emoji'), message(6, '[图片]', kind='image', mine=True)]
+        data = json.loads(''.join(export_training_json(rows)))
+        self.assertEqual(data, [
+            {'conversations': [{'role': 'user', 'content': '我现在都学乖了'},
+                               {'role': 'assistant', 'content': '好的'}]},
+        ])
+
+    def test_plain_brackets_are_not_treated_as_emoji(self):
+        rows = [message(1, '[抖音口令]'), message(2, '收到[已收款]', mine=True)]
+        data = json.loads(''.join(export_training_json(rows)))
+        self.assertEqual(data, [
+            {'conversations': [{'role': 'user', 'content': '[抖音口令]'},
+                               {'role': 'assistant', 'content': '收到[已收款]'}]},
+        ])

@@ -89,4 +89,6 @@ def merge_v3_wal(source: Path, target: Path, key_hex: str) -> None:
                 data = _cbc_decrypt(key, encrypted[-48:-32], encrypted[skip:-48])
                 copy.seek((number - 1) * PAGE_SIZE)
                 copy.write((SQLITE_HEADER if skip else b'') + data + encrypted[-48:])
-            copy.truncate(page_count * PAGE_SIZE)
+            # 只在 WAL 记录的库更大时扩展，不能截断主库已有的页
+            if page_count * PAGE_SIZE > copy.tell():
+                copy.truncate(page_count * PAGE_SIZE)

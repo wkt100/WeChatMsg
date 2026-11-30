@@ -31,6 +31,7 @@ class Archive:
     last_backup: float = 0
     configured_at: float = 0
     previous_archives: tuple[str, ...] = ()
+    focus_config: str = ''  # 单人同步配置（JSON），由启动器读写
 
     @property
     def label(self):
